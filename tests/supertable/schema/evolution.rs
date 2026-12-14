@@ -2107,6 +2107,144 @@ fn a_vector_filter_on_a_column_added_again_finds_only_rows_written_after() {
     assert_eq!(rows(&db, &sql), expected, "{sql}");
 }
 
+/// A vector search filtered by text on a column added after the first
+/// append finds only the row written after: the older file holds none of
+/// the column, so none of its rows match and it does not fail the search.
+#[test]
+fn a_vector_filter_on_a_column_added_later_finds_only_rows_written_after() {
+    vector_filter_on_a_late_column(false, false);
+}
+
+/// The same filter when the older rows sit in the hidden index.
+#[test]
+fn a_vector_filter_on_a_column_added_later_with_a_hidden_index() {
+    vector_filter_on_a_late_column(true, false);
+}
+
+/// A column dropped and added again when the older rows, which hold the
+/// dropped column's terms, sit in the hidden index.
+#[test]
+fn a_vector_filter_on_a_column_added_again_with_a_hidden_index() {
+    vector_filter_on_a_late_column(true, true);
+}
+
+/// Append `ROWS` rows, add the text column `a` (or drop and add it again
+/// when `again`, where every older row holds `pope` in the dropped `a`),
+/// append one row `new` whose `a` holds `pope`, and filter on it.
+fn vector_filter_on_a_late_column(drain: bool, again: bool) {
+    /// The narrowest vector dimension supported by the index.
+    const DIM: usize = 16;
+    /// Enough rows to build a hidden index rather than an empty fixture.
+    const ROWS: usize = 64;
+    /// More than the one matching row, so an older row that matched shows.
+    const K: usize = 10;
+    /// Fixed seed for non-degenerate vector training data.
+    const SEED: u64 = 42;
+    let dir = TempDir::new().expect("tempdir");
+    let uri = if drain {
+        dir.path().to_str().expect("utf8 path")
+    } else {
+        "memory://"
+    };
+    let db = connect(uri).expect("connect");
+    let item = Arc::new(Field::new("item", DataType::Float32, true));
+    let mut fields = vec![
+        Field::new("title", DataType::LargeUtf8, false),
+        Field::new(
+            "emb",
+            DataType::FixedSizeList(Arc::clone(&item), DIM as i32),
+            false,
+        ),
+    ];
+    let mut spec = IndexSpec::new()
+        .fts("title")
+        .vector("emb", DIM, Metric::L2Sq);
+    if again {
+        fields.push(Field::new("a", DataType::LargeUtf8, false));
+        spec = spec.fts("a");
+    }
+    let docs = db
+        .create_table(TABLE, Arc::new(Schema::new(fields)), spec)
+        .expect("create");
+    let vectors = FixedSizeListArray::try_new(
+        Arc::clone(&item),
+        DIM as i32,
+        Arc::new(Float32Array::from(distinct_unit_vectors(ROWS, DIM, SEED))),
+        None,
+    )
+    .expect("vectors");
+    let names: Vec<String> = (0..ROWS).map(|i| format!("row{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut columns: Vec<(&str, ArrayRef)> =
+        vec![("title", titles(&names)), ("emb", Arc::new(vectors))];
+    if again {
+        columns.push(("a", titles(&vec!["pope"; ROWS])));
+    }
+    docs.append(&batch(columns), None)
+        .expect("append older rows");
+    if drain {
+        docs.local_handle()
+            .drain_vectors_to_cells_sync()
+            .expect("drain");
+        assert_eq!(
+            docs.local_handle()
+                .vector_index_table()
+                .expect("hidden index")
+                .reader()
+                .expect("reader")
+                .n_docs_total(),
+            ROWS as u64
+        );
+    }
+    let index = if again {
+        drop_column(&db, "a")
+    } else {
+        ColumnIndex::fts(Analyzer::Standard)
+    };
+    add_text_column(&db, "a", index);
+    let new_vector = FixedSizeListArray::try_new(
+        item,
+        DIM as i32,
+        Arc::new(Float32Array::from(vec![1.0; DIM])),
+        None,
+    )
+    .expect("new vector");
+    docs.append(
+        &batch(vec![
+            ("title", titles(&["new"])),
+            ("a", titles(&["pope"])),
+            ("emb", Arc::new(new_vector)),
+        ]),
+        None,
+    )
+    .expect("append the row with the column");
+    let filter = VectorFilter {
+        column: "a",
+        query: "pope",
+        mode: BoolMode::Or,
+    };
+    let got = docs
+        .vector_search("emb", &[1.0; DIM], K, Some(filter), Some(&["title"]))
+        .expect("search");
+    let mut found: Vec<&str> = Vec::new();
+    for batch in &got {
+        let title = batch
+            .column_by_name("title")
+            .expect("title")
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .expect("titles");
+        found.extend((0..title.len()).map(|i| title.value(i)));
+    }
+    assert_eq!(found, ["new"], "hidden {drain}, again {again}");
+    let query = vec!["1"; DIM].join(",");
+    let sql = format!(
+        "SELECT title FROM vector_search('{TABLE}', 'emb', '{query}', {K}) \
+         WHERE a LIKE 'pope%'"
+    );
+    assert_eq!(rows(&db, &sql), ["new"], "{sql}");
+}
+
 /// A file written before field ids still answers `text_match` by the
 /// column's name.
 /// - The fixture's three files, written by an engine that recorded no field
